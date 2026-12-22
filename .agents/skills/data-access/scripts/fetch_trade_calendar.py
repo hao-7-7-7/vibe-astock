@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A 股交易日历(全市场维度):最近一个交易日、今天是否交易日、近 N 天日历。源:baostock `query_trade_dates`(零鉴权 TCP)。
+"""A 股交易日历(全市场维度):最近一个交易日、今天是否交易日、近 N 天日历。源:baostock `query_trade_dates`(零鉴权 TCP);失败时降级深交所官方月历(2026-12-22 补丁,信封标记 source=szse 与降级原因)。
 
 用途:判定 fetch_quote 的报价日期差异是"全市场休市 / 盘前"还是"个股停牌 / 陈旧"(company-research §2 依赖矩阵)。
 输出(均为 evidence,symbol=MARKET,market=CN):
@@ -35,6 +35,7 @@ def main() -> None:
     args = p.parse_args()
     parse_symbol_or_exit(args.symbol, SCRIPT, args.out_dir)  # 只校验格式
     res = result_skeleton(SCRIPT, "MARKET", "CN")
+    source, endpoint_label, degraded = "baostock", EP, None
     try:
         import baostock as bs
         today = datetime.now(TZ_SH).date()
@@ -57,7 +58,22 @@ def main() -> None:
                 bs.logout()
         if not rows:
             raise ValueError("交易日历为空")
-        raw = save_raw(args.out_dir, "baostock", EP, json.dumps(rows, ensure_ascii=False).encode("utf-8"), "json",
+    except Exception as baostock_err:  # noqa: BLE001 baostock 登录/查询失败 → 深交所官方月历备源(权威,不按工作日猜)
+        today = datetime.now(TZ_SH).date()
+        start = today - timedelta(days=args.days)
+        from sources.astock_ported import trading_calendar
+        rows, y, m = [], start.year, start.month
+        while (y, m) <= (today.year, today.month):
+            frame = trading_calendar(y, m)
+            rows += [{"calendar_date": str(d), "is_trading_day": "1" if bool(o) else "0"}
+                     for d, o in zip(frame["date"], frame["is_open"]) if start.isoformat() <= str(d) <= today.isoformat()]
+            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        if not rows:
+            raise RuntimeError(f"baostock 失败({baostock_err});深交所日历亦为空") from baostock_err
+        source, endpoint_label = "szse", "szse_month_calendar"
+        degraded = f"baostock 交易日历失败({str(baostock_err)[:80]}),已降级深交所官方月历"
+    try:
+        raw = save_raw(args.out_dir, source, endpoint_label, json.dumps(rows, ensure_ascii=False).encode("utf-8"), "json",
                        kind="extracted")
         trading = [r["calendar_date"] for r in rows if r.get("is_trading_day") == "1"]
         if len(trading) < 2:
@@ -78,18 +94,20 @@ def main() -> None:
                         ("is_today_trading_day", is_today_td, "bool"), ("session_phase", phase, "text"),
                         ("reference_quote_day", ref_day, "date")):
             res["evidence"].append(evidence(script=SCRIPT, symbol="MARKET", market="CN", field=f, value=v, unit=u,
-                                            period=today_str(), source="baostock", endpoint=EP, raw_ref=raw["raw_ref"],
+                                            period=today_str(), source=source, endpoint=endpoint_label, raw_ref=raw["raw_ref"],
                                             currency="n/a", note="extracted:SDK 行数据拼装;全市场日历,非个股;"
                                                                  "session_phase 按 Asia/Shanghai 当前时刻推算"))
         res["extra"] = {"window": [rows[0]["calendar_date"], rows[-1]["calendar_date"]], "trading_days": len(trading),
                         "last_trading_day": last_td, "previous_trading_day": prev_td, "is_today_trading_day": is_today_td,
                         "session_phase": phase, "reference_quote_day": ref_day, "checked_at": now_iso(),
-                        "provenance": lib_versions("baostock")}
-        res["primary_source"] = "baostock"
-        res["status"] = "ok"
-        res["used_sources"].append("baostock")
+                        "provenance": lib_versions("baostock") if source == "baostock" else {"calendar": "szse official monthList"}}
+        res["primary_source"] = source
+        res["status"] = "partial" if degraded else "ok"
+        if degraded:
+            res["extra"]["degraded"] = degraded
+        res["used_sources"].append(source)
     except Exception as e:  # noqa: BLE001
-        record_error(res, "baostock", EP, e)
+        record_error(res, source, endpoint_label, e)
         res["status"] = "failed"
     finish(res, args.out_dir)
 

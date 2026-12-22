@@ -39,7 +39,7 @@ export const SCHEMA = 1;
 export const MAX_TRIES = 6;
 const QUOTE_BATCH = 50;
 export const INTRADAY_DIR_REL = path.join("shortline", "intraday");
-export const INTRADAY_SOURCE = "腾讯实时行情(昨日涨停股此刻涨跌)+ 东财涨停 / 炸板 / 跌停池(盘中情绪 cn_shortline_live);名单为昨日梯队 cn_shortline_ladder";
+export const INTRADAY_SOURCE = "腾讯实时行情(失败降级新浪备源,gaps 标注;昨日涨停股此刻涨跌)+ 东财涨停 / 炸板 / 跌停池(盘中情绪 cn_shortline_live);名单为昨日梯队 cn_shortline_ladder";
 
 const HM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 export const isSlot = (s: unknown): s is Slot => typeof s === "string" && (SLOTS as readonly string[]).includes(s);
@@ -348,6 +348,8 @@ export async function captureSnapshot(ctx: ServiceContext, slot: Slot, signal: A
   });
   const missingBatches = envs.filter((e) => !e).length;
   if (missingBatches) gaps.push(`行情分 ${batches.length} 批取(每批最多 ${QUOTE_BATCH} 只),其中 ${missingBatches} 批没取到`);
+  if (envs.some((e) => String((e as { extra?: { degraded?: unknown } } | undefined)?.extra?.degraded ?? "").includes("备源")))
+    gaps.push("腾讯行情失败,本张快照行情来自新浪备源(涨跌停价按制度推算)");
   const cohort = cohortStats(ladder.stocks, quotesOf(envs.filter(Boolean)), basis, day);
   if (!cohort) {
     return { ok: false, reason: basis === "open" ? "没取到今天 09:25 的开盘价(可能还没出,窗口内会再试)" : "行情时间都不是今天(可能今天没开市,或行情没取到)" };

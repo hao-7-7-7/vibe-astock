@@ -34,7 +34,7 @@ export const ALERTS_KEEP = 500;
 export const LISTS_EVERY_MS = 120_000;
 const QUOTE_BATCH = 50;
 export const ALERTS_DIR_REL = path.join("shortline", "alerts");
-export const WATCH_SOURCE = "腾讯实时行情;名单:持仓与自选(台账)、昨日梯队 cn_shortline_ladder、昨日成交额前十 cn_shortline_turnover_top、500 亿以上 cn_shortline_bigcaps";
+export const WATCH_SOURCE = "腾讯实时行情(失败降级新浪备源,页面 notes 标注);名单:持仓与自选(台账)、昨日梯队 cn_shortline_ladder、昨日成交额前十 cn_shortline_turnover_top、500 亿以上 cn_shortline_bigcaps";
 
 // ---------------------------------------------------------------- 时段
 
@@ -339,7 +339,7 @@ async function calendar(ctx: ServiceContext, st: State, day: string, nowMs: numb
   return facts;
 }
 
-async function fetchQuotes(ctx: ServiceContext, codes: string[], fresh: boolean, fetch: Fetch, signal: AbortSignal): Promise<{ quotes: Map<string, WQuote>; failedBatches: number; batches: number }> {
+async function fetchQuotes(ctx: ServiceContext, codes: string[], fresh: boolean, fetch: Fetch, signal: AbortSignal): Promise<{ quotes: Map<string, WQuote>; failedBatches: number; batches: number; degraded: boolean }> {
   const batches: string[][] = [];
   for (let i = 0; i < codes.length; i += QUOTE_BATCH) batches.push(codes.slice(i, i + QUOTE_BATCH));
   const envs = await pool(batches, 3, async (b) => {
@@ -351,7 +351,9 @@ async function fetchQuotes(ctx: ServiceContext, codes: string[], fresh: boolean,
       return undefined;
     }
   });
-  return { quotes: wquotesOf(envs.filter(Boolean)), failedBatches: envs.filter((e) => !e).length, batches: batches.length };
+  const degraded = envs.some((e) => typeof (e as { extra?: { degraded?: unknown } } | undefined)?.extra?.degraded === "string"
+    && String((e as { extra: { degraded: string } }).extra.degraded).includes("备源"));
+  return { quotes: wquotesOf(envs.filter(Boolean)), failedBatches: envs.filter((e) => !e).length, batches: batches.length, degraded };
 }
 
 export interface PollDeps { fetch?: Fetch; clock?: () => Date }
@@ -391,6 +393,7 @@ async function pollOnce(ctx: ServiceContext, st: State, signal: AbortSignal, dep
     if (focusDue) st.focusAt = nowMs;
     if (bigDue) { st.bigAt = nowMs; st.bigRefreshed = now.toISOString(); }
     if (r.failedBatches) notes.push(`行情这一轮分 ${r.batches} 批取,${r.failedBatches} 批没取到,稍后自动重试`);
+    if (r.degraded) notes.push("腾讯行情失败,本轮已降级新浪备源(缺 pe/pb/市值/换手/量比,涨跌停价按制度推算)");
 
     if (live) {
       const fresh: Alert[] = [];

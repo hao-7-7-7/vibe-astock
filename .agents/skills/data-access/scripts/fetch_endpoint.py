@@ -145,8 +145,11 @@ def main() -> None:
         res["evidence"].extend(mapped.get("evidence", []))
         res["extra"].update(mapped.get("extra", {}))
         res["missing"].extend(mapped.get("missing", []))
-        res["primary_source"] = ctx["source"]
-        res["used_sources"].append(ctx["source"])
+        # mapper 可声明实际用到的源(如腾讯失败降级新浪):信封如实标记,不冒充注册表主源
+        res["primary_source"] = res["extra"].get("primary_source") or ctx["source"]
+        for _s in res["extra"].get("used_sources") or [ctx["source"]]:
+            if _s not in res["used_sources"]:
+                res["used_sources"].append(_s)
         status = mapped.get("status")
         if status is None:
             status = "ok" if res["evidence"] and not res["missing"] else ("partial" if res["evidence"] else "failed")

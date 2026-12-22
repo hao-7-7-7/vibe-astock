@@ -56,11 +56,15 @@ def tencent_quotes_map(result: dict, ctx: dict) -> dict:
     day = today_str()
     evs, stale, missing = [], [], []
     for code, q in result.items():
+        src = q.get("_source") or "tencent"
         note = f"{q.get('name')}({q.get('query')})" + (f";僵尸报价:{q.get('stale_reason')}" if q.get("is_stale") else "")
+        if src == "sina":
+            note += ";新浪备源(腾讯失败降级,缺 pe/pb/市值/换手/量比" + (",涨跌停价按制度由昨收推算" if q.get("_limit_computed") else "") + ")"
         # 🔴 **逐行判市场**:这个端点同时能取 A股 / 美股 / 港股(腾讯的 usDJI、hkHSI 等)。
         #    沿用端点级的 CN 会把道指标成 `CNY` —— 数字对、标签错,而界面上不显示币种,
         #    所以**看不出来**;错的那份会随证据进 AI 上下文。市场决定币种(见 `ev()`)。
-        rctx = {**ctx, "market": _tx_market(str(code))}
+        rctx = {**ctx, "market": _tx_market(str(code)), "source": src,
+                "endpoint": "hq.sinajs.cn/list 批量(备源)" if src == "sina" else ctx["endpoint"]}
         e, miss = dict_fields(rctx, q, _tx_specs(rctx["market"]), day, record_key=str(code), note=note)
         evs += e
         # 缺的字段如实列出(腾讯给空值时不再读成 0);港美股本来就没有的几项(涨跌停、量比、静态市盈率)不算缺
@@ -72,7 +76,12 @@ def tencent_quotes_map(result: dict, ctx: dict) -> dict:
         if q.get("is_stale"):
             stale.append(code)
     all_stale = bool(stale) and len(stale) == len(result)
-    return out(evs, extra={"stale": stale, "codes": list(result)}, missing=missing, status="partial" if all_stale else None, degraded="全部为僵尸报价(停牌 / 废码 / 非交易时段无成交)" if all_stale else None)
+    used = sorted({(q.get("_source") or "tencent") for q in result.values()})
+    degraded = "全部为僵尸报价(停牌 / 废码 / 非交易时段无成交)" if all_stale else (
+        "腾讯行情失败,已降级新浪备源(缺 pe/pb/市值/换手/量比)" if "sina" in used else None)
+    return out(evs, extra={"stale": stale, "codes": list(result), "used_sources": used,
+                           "primary_source": used[0] if len(used) == 1 else "tencent+sina"},
+               missing=missing, status="partial" if (all_stale or "sina" in used) else None, degraded=degraded)
 
 
 # ---------- 新浪 ----------

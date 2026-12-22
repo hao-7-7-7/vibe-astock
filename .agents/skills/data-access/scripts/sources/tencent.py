@@ -1,4 +1,8 @@
-"""腾讯财经源:批量实时行情(个股 / 指数 / ETF / 北交所),含僵尸报价判定。移植自 a-stock-data SKILL.md §1.2。零鉴权。"""
+"""腾讯财经源:批量实时行情(个股 / 指数 / ETF / 北交所),含僵尸报价判定。移植自 a-stock-data SKILL.md §1.2。零鉴权。
+
+备源(2026-12-22 补丁):腾讯 qt.gtimg.cn 超时/失败或缺行时,A 股代码降级新浪 hq.sinajs.cn 批量行情,
+每行以 _source 标记真实来源(sina 行缺 pe/pb/市值/换手/量比,涨跌停价按涨跌幅制度由昨收推算并注明)。
+港美股无备源,腾讯失败照常抛错,不冒充。"""
 from __future__ import annotations
 
 import os
@@ -61,7 +65,7 @@ _GLOBAL_LAYOUT = {
 _NOT_IN_GLOBAL = ("limit_up", "limit_down", "vol_ratio", "pe_static", "amplitude_pct")
 
 
-def tencent_quotes(codes) -> dict:
+def _tencent_quotes_raw(codes) -> dict:
     """批量行情:{入参写法: {name, price, last_close, open, change_pct, high, low, amount_wan, turnover_pct, pe_ttm, pb, mcap_yi, float_mcap_yi, limit_up, limit_down, vol_ratio, pe_static, quote_time, is_stale, stale_reason?}}
 
     quote_time 是腾讯给的成交时间(交易所当地时间,原样):A股 20261009110653、港股 2026/10/09 10:51:51、美股 2026-10-08 16:00:01。
@@ -74,7 +78,7 @@ def tencent_quotes(codes) -> dict:
         p = tencent_prefix(c)
         prefixed.append(p)
         key_of[p] = c
-    r = http_get("https://qt.gtimg.cn/q=" + ",".join(prefixed), headers=_HDR, timeout=10, encoding="gbk", ext="txt")
+    r = http_get("https://qt.gtimg.cn/q=" + ",".join(prefixed), headers=_HDR, timeout=3, encoding="gbk", ext="txt")  # 3s:超时后要留时间给新浪备源,盯盘轮询不能被单源拖住
     r.raise_for_status()
     result: dict = {}
     for line in r.text.strip().split(";"):
@@ -100,7 +104,96 @@ def tencent_quotes(codes) -> dict:
             q["stale_reason"] = "北交所老号段,多数已迁至 920xxx,请按名称反查现行代码"
         elif q["is_stale"]:
             q["stale_reason"] = "成交量为 0(停牌 / 未开盘 / 废码),报价非当日真实成交"
+        q["_source"] = "tencent"
         result[code] = q
+    return result
+
+
+# ---------------------------------------------------------------- 新浪备源
+_SINA_HDR = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"}
+
+
+def _limit_pct(code6: str, name: str) -> float:
+    """涨跌幅制度(与 shortline.board_of 同口径):北交所 30%、创业板/科创板 20%、主板 10%(ST 自 2026-07-06 起亦 10%)。"""
+    if code6.startswith(("43", "83", "87", "88", "92")):
+        return 30.0
+    if code6.startswith(("30", "688", "689")):
+        return 20.0
+    return 10.0
+
+
+def _sina_quotes(codes) -> dict:
+    """新浪批量行情(仅 A 股/指数):字段对齐腾讯行结构,缺的估值字段留 None,不编造。"""
+    prefixed, key_of = [], {}
+    for c in codes:
+        p = tencent_prefix(c)
+        if p[:2] not in ("sh", "sz", "bj"):
+            continue
+        prefixed.append(p)
+        key_of[p] = c
+    if not prefixed:
+        return {}
+    r = http_get("https://hq.sinajs.cn/list=" + ",".join(prefixed), headers=_SINA_HDR, timeout=8, encoding="gbk", ext="txt")
+    r.raise_for_status()
+    result: dict = {}
+    for line in r.text.strip().split(";"):
+        if "=" not in line or '"' not in line:
+            continue
+        key = line.split("=")[0].split("_")[-1]
+        vals = line.split('"')[1].split(",")
+        if len(vals) < 32 or not vals[0]:
+            continue
+        code = key_of.get(key, key[2:])
+        def f(i):
+            try:
+                v = float(vals[i])
+            except (ValueError, IndexError):
+                return None
+            return v if v == v else None
+        price, last_close, open_ = f(3), f(2), f(1)
+        amount_yuan = f(9)
+        pct = round((price / last_close - 1) * 100, 3) if price and last_close else None
+        code6 = key[2:]
+        is_index = code6.startswith(("000", "399")) and key[:2] in ("sh", "sz") and code6 in (
+            "000001", "000016", "000300", "000688", "000852", "000905", "000010", "399001", "399006", "399005")
+        lim = None if is_index or not last_close else _limit_pct(code6, vals[0])
+        q = {"name": vals[0], "price": price, "last_close": last_close, "open": open_,
+             "change_amt": round(price - last_close, 3) if price is not None and last_close else None,
+             "change_pct": pct, "high": f(4), "low": f(5),
+             "amount_wan": amount_yuan / 1e4 if amount_yuan is not None else None,
+             "turnover_pct": None, "pe_ttm": None, "amplitude_pct": None,
+             "float_mcap_yi": None, "mcap_yi": None, "pb": None,
+             "limit_up": round(last_close * (1 + lim / 100), 2) if lim else None,
+             "limit_down": round(last_close * (1 - lim / 100), 2) if lim else None,
+             "vol_ratio": None, "pe_static": None,
+             "quote_time": (vals[30].replace("-", "") + vals[31].replace(":", "")) if len(vals) > 31 else "",
+             "query": key, "_source": "sina", "_limit_computed": bool(lim)}
+        q["is_stale"] = bool(amount_yuan == 0 and price is not None and price == last_close and price > 0)
+        if q["is_stale"]:
+            q["stale_reason"] = "成交额为 0(停牌 / 未开盘 / 废码),报价非当日真实成交(新浪备源)"
+        result[code] = q
+    return result
+
+
+def tencent_quotes(codes) -> dict:
+    """腾讯批量行情;失败或缺行时 A 股降级新浪备源(逐行 _source 标记,见模块 docstring)。"""
+    if isinstance(codes, str):
+        codes = [x for x in codes.replace(" ", "").split(",") if x]
+    codes = list(codes)
+    try:
+        result = _tencent_quotes_raw(codes)
+        err = None
+    except Exception as e:  # noqa: BLE001 腾讯超时/被拒 → 备源;港美股无备源时把原错抛回去
+        result, err = {}, e
+    missing = [c for c in codes if c not in result]
+    if missing:
+        try:
+            result.update(_sina_quotes(missing))
+        except Exception:
+            if err is not None and not result:
+                raise err
+    if not result and err is not None:
+        raise err
     return result
 
 
